@@ -1,0 +1,485 @@
+# AdapQuest System Flow Diagrams
+
+## 1. Complete Survey Flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as SurveyController
+    participant SM as SurveyManager
+    participant SS as SessionService
+    participant A as Agent
+    participant DB as Database
+    participant I as Inference Engine
+
+    C->>API: GET /survey/init/{accessCode}
+    API->>SS: registerNewSession()
+    SS->>DB: Save Session (token, start)
+    SS-->>API: Session
+    API->>SM: init(token, survey)
+    SM->>A: new Agent(survey)
+    A->>I: Load Bayesian model
+    A-->>SM: Agent initialized
+    SM->>A: getState()
+    A->>I: Query all skills
+    I-->>A: Initial probabilities
+    A-->>SM: Initial State
+    SM->>DB: Save State
+    SM-->>API: Success
+    API-->>C: {token, surveyId, start}
+
+    loop Question-Answer Cycle
+        C->>API: GET /survey/question/{token}
+        API->>SM: nextQuestion(token)
+        SM->>A: next()
+
+        alt Mandatory questions exist
+            A-->>SM: Poll mandatory queue
+        else Adaptive selection
+            A->>A: nextQuestion()
+            loop For each skill
+                A->>I: query(model, observations, skill)
+                I-->>A: P(Skill | evidence)
+                loop For each question
+                    A->>I: query(model, observations, question)
+                    I-->>A: P(Question | evidence)
+                    loop For each answer state
+                        A->>A: Simulate answer
+                        A->>I: query(model, hypotheticalObs, skill)
+                        I-->>A: P(Skill | answer)
+                        A->>A: Calculate conditional entropy
+                    end
+                    A->>A: Calculate info gain
+                end
+            end
+            A->>A: Select max info gain question
+        end
+
+        SM-->>API: Question
+        API-->>C: {id, question, answers[], score}
+
+        C->>C: Display question
+        C->>C: User selects answer
+
+        C->>API: POST /survey/answer/{token} {question, answer}
+        API->>SM: checkAnswer(token, answer)
+        SM->>A: check(answer)
+        A->>A: Update observations
+        A->>A: Mark question as done
+        A-->>SM: Success
+        SM->>A: getState()
+        A->>I: Query all skills
+        I-->>A: Updated probabilities
+        A-->>SM: Updated State
+        SM->>DB: Save Answer
+        SM->>DB: Save State
+        SM-->>API: Success
+        API-->>C: 200 OK
+
+        alt Check stopping criteria
+            API->>SM: isFinished(token)
+            SM->>A: checkStop()
+
+            alt No questions OR max reached OR score converged
+                A-->>SM: true
+                SM->>DB: Update Session.end
+                SM->>SM: Remove Agent from memory
+                SM-->>API: Finished
+                API-->>C: 204 NO_CONTENT
+                C->>API: GET /survey/results/{token}
+                API->>DB: Load final State
+                DB-->>API: State
+                API-->>C: {token, duration, state}
+            else Continue
+                A-->>SM: false
+                Note over C,I: Loop continues
+            end
+        end
+    end
+```
+
+## 2. Adaptive Question Selection Algorithm
+
+```mermaid
+flowchart TD
+    Start([Start: nextQuestion]) --> CheckMandatory{Mandatory\nquestions?}
+
+    CheckMandatory -->|Yes| ReturnMandatory[Return first\nmandatory question]
+    CheckMandatory -->|No| InitVars[maxIG = -∞\nbestQuestion = null]
+
+    InitVars --> LoopSkills[For each Skill S]
+
+    LoopSkills --> QuerySkill[Query: P_S = P(S | observations)]
+    QuerySkill --> CalcHS[HS = entropy(P_S)]
+    CalcHS --> CheckValid{isSkillValid(S, HS)?}
+
+    CheckValid -->|No| NextSkill[Next skill]
+    CheckValid -->|Yes| LoopQuestions[For each Question Q\nfor skill S]
+
+    LoopQuestions --> QueryQuestion[Query: P_Q = P(Q | observations)]
+    QueryQuestion --> GetStates[numStates = Q.states]
+    GetStates --> InitHSQ[HSQ = 0]
+
+    InitHSQ --> LoopStates[For i = 0 to numStates]
+
+    LoopStates --> SimAnswer[Create hypothetical:\nqi = observations + Q=i]
+    SimAnswer --> QueryCondition[Query: P_S_qi = P(S | qi)]
+    QueryCondition --> CalcHSqi[HSqi = entropy(P_S_qi)]
+    CalcHSqi --> GetProb[Pqi = P_Q[i]]
+    GetProb --> UpdateHSQ[HSQ += HSqi * Pqi]
+
+    UpdateHSQ --> MoreStates{More states?}
+    MoreStates -->|Yes| LoopStates
+    MoreStates -->|No| CalcIG[IG = max(0, HS - HSQ)]
+
+    CalcIG --> SetScore[Q.score = IG]
+    SetScore --> CheckMax{IG > maxIG?}
+
+    CheckMax -->|Yes| UpdateMax[maxIG = IG\nbestQuestion = Q]
+    CheckMax -->|No| NextQuestion
+
+    UpdateMax --> NextQuestion[Next question]
+    NextQuestion --> MoreQuestions{More questions\nfor skill?}
+
+    MoreQuestions -->|Yes| LoopQuestions
+    MoreQuestions -->|No| NextSkill
+
+    NextSkill --> MoreSkills{More skills?}
+    MoreSkills -->|Yes| LoopSkills
+    MoreSkills -->|No| CheckNull{bestQuestion\n== null?}
+
+    CheckNull -->|Yes| ThrowError[Throw: No valid\nquestion found]
+    CheckNull -->|No| ReturnBest[Return bestQuestion]
+
+    ReturnMandatory --> End([End])
+    ReturnBest --> End
+    ThrowError --> End
+```
+
+## 3. Skill Validity Check
+
+```mermaid
+flowchart TD
+    Start([isSkillValid Skill, score]) --> GetDone[questionsDone = count\nper skill]
+
+    GetDone --> CheckAvail{Questions\navailable?}
+    CheckAvail -->|No| ReturnFalse1[Return FALSE:\nNo questions left]
+    CheckAvail -->|Yes| CheckMin{questionsDone\n≤ minPerSkill?}
+
+    CheckMin -->|Yes| ReturnTrue1[Return TRUE:\nNeed minimum coverage]
+    CheckMin -->|No| CheckMax{questionsDone\n> maxPerSkill?}
+
+    CheckMax -->|Yes| ReturnFalse2[Return FALSE:\nToo many for skill]
+    CheckMax -->|No| CheckGlobalMin{totalQuestions\n< minTotal?}
+
+    CheckGlobalMin -->|Yes| ReturnTrue2[Return TRUE:\nNeed global minimum]
+    CheckGlobalMin -->|No| CheckUpper{score >\nupperThreshold?}
+
+    CheckUpper -->|Yes| ReturnFalse3[Return FALSE:\nSkill mastered]
+    CheckUpper -->|No| CheckLower{score <\nlowerThreshold?}
+
+    CheckLower -->|Yes| ReturnFalse4[Return FALSE:\nSkill failed]
+    CheckLower -->|No| ReturnTrue3[Return TRUE:\nSkill still valid]
+
+    ReturnFalse1 --> End([End])
+    ReturnFalse2 --> End
+    ReturnFalse3 --> End
+    ReturnFalse4 --> End
+    ReturnTrue1 --> End
+    ReturnTrue2 --> End
+    ReturnTrue3 --> End
+```
+
+## 4. Stopping Criteria Check
+
+```mermaid
+flowchart TD
+    Start([checkStop]) --> CheckEmpty{questions.isEmpty?}
+
+    CheckEmpty -->|Yes| StopEmpty[STOP: No more questions]
+    CheckEmpty -->|No| CheckMaxTotal{questionsDone\n≥ maxTotal?}
+
+    CheckMaxTotal -->|Yes| StopMax[STOP: Max questions reached]
+    CheckMaxTotal -->|No| CheckMinTotal{questionsDone\n< minTotal?}
+
+    CheckMinTotal -->|Yes| CheckValidSkills{Any skill\nstill valid?}
+    CheckValidSkills -->|Yes| Continue1[CONTINUE:\nNeed more questions]
+    CheckValidSkills -->|No| StopNoValid[STOP: No valid skills]
+
+    CheckMinTotal -->|No| CalcMean[meanScore =\naverage all skill scores]
+
+    CalcMean --> CheckThreshold{meanScore outside\n[lowerT, upperT]?}
+    CheckThreshold -->|Yes| StopScore[STOP: Score threshold]
+    CheckThreshold -->|No| CheckDepleted{All skills\ndepleted?}
+
+    CheckDepleted -->|Yes| StopDepleted[STOP: All depleted]
+    CheckDepleted -->|No| Continue2[CONTINUE: Keep going]
+
+    StopEmpty --> End([End: Return TRUE])
+    StopMax --> End
+    StopNoValid --> End
+    StopScore --> End
+    StopDepleted --> End
+    Continue1 --> End2([End: Return FALSE])
+    Continue2 --> End2
+```
+
+## 5. Data Model Relationships
+
+```mermaid
+erDiagram
+    Survey ||--o{ Session : "has many"
+    Survey ||--o{ Question : "contains"
+    Survey ||--o{ Skill : "assesses"
+
+    Question ||--o{ QuestionAnswer : "has answers"
+    Question }o--o{ Skill : "tests"
+
+    Skill ||--o{ SkillState : "has states"
+
+    Session ||--o{ State : "history"
+    Session ||--o{ Answer : "responses"
+
+    Answer }o--|| QuestionAnswer : "references"
+
+    State }o--o{ Skill : "scores"
+
+    Survey {
+        Long id PK
+        String accessCode UK
+        String modelData
+        Boolean isAdaptive
+        Integer questionTotalMin
+        Integer questionTotalMax
+        Double scoreUpperThreshold
+    }
+
+    Question {
+        Long id PK
+        String name
+        String question
+        Boolean mandatory
+        Boolean multipleChoice
+        Double score "info gain"
+    }
+
+    QuestionAnswer {
+        Long id PK
+        String text
+        Integer variable
+        Integer state
+        Boolean correct
+        Boolean directEvidence
+    }
+
+    Skill {
+        Long id PK
+        String name
+        Integer variable
+    }
+
+    SkillState {
+        Long id PK
+        Integer state
+        String name
+    }
+
+    Session {
+        Long id PK
+        String token UK
+        DateTime start
+        DateTime end
+        String userAgent
+    }
+
+    State {
+        Long id PK
+        Map scores "skill->score"
+        Map probabilities "skill->distribution"
+        Integer totalAnswers
+        DateTime creation
+    }
+
+    Answer {
+        Long id PK
+        Boolean isCorrect
+        DateTime creation
+    }
+```
+
+## 6. Agent Class Hierarchy
+
+```mermaid
+classDiagram
+    class Agent {
+        <<interface>>
+        +next() Question
+        +check(Answer) void
+        +isFinished() boolean
+        +getState() State
+    }
+
+    class AgentGeneric~F~ {
+        <<abstract>>
+        #questions: LinkedList~Question~
+        #mandatoryQuestions: LinkedList~Question~
+        #questionsDone: List~Question~
+        #observations: TIntIntMap
+        #finished: boolean
+        +next() Question
+        +check(Answer) void
+        #nextQuestion()* Question
+    }
+
+    class AgentPrecise {
+        <<abstract>>
+        #model: DAGModel~BayesianFactor~
+        #inference: InferenceEngine
+        #scoring: ScoringFunction
+        #skills: List~Skill~
+        #questionsAvailablePerSkill: Map
+        #questionsDonePerSkill: Map
+        +nextQuestion()* Question
+        +checkStop()* boolean
+        #isSkillValid(Skill) boolean
+    }
+
+    class AgentPreciseAdaptive {
+        +nextQuestion() Question
+        +checkStop() boolean
+        +isSkillValid(Skill, score) boolean
+    }
+
+    class AgentPreciseAdaptiveSimple {
+        +nextQuestion() Question
+        +checkStop() boolean
+    }
+
+    class AgentPreciseAdaptiveStructural {
+        +nextQuestion() Question
+        +checkStop() boolean
+    }
+
+    class AgentPreciseNonAdaptive {
+        +nextQuestion() Question
+        +checkStop() boolean
+    }
+
+    Agent <|.. AgentGeneric
+    AgentGeneric <|-- AgentPrecise
+    AgentPrecise <|-- AgentPreciseAdaptive
+    AgentPrecise <|-- AgentPreciseAdaptiveSimple
+    AgentPrecise <|-- AgentPreciseAdaptiveStructural
+    AgentPrecise <|-- AgentPreciseNonAdaptive
+```
+
+## 7. System Architecture
+
+```mermaid
+graph TB
+    subgraph Client Layer
+        Browser[Web Browser]
+        API_Client[API Client]
+    end
+
+    subgraph Controller Layer
+        SC[SurveyController]
+        DC[DemoController]
+        CC[ConsoleController]
+    end
+
+    subgraph Service Layer
+        SMS[SurveyManagerService]
+        SS[SessionService]
+    end
+
+    subgraph Agent Layer
+        AM[Agent Manager<br/>Map&lt;token, Agent&gt;]
+        A1[Agent Instance 1]
+        A2[Agent Instance 2]
+        AN[Agent Instance N]
+    end
+
+    subgraph Inference Layer
+        IE[InferenceEngine<br/>Loopy Belief Propagation]
+        SF[ScoringFunction<br/>Entropy | Mode]
+    end
+
+    subgraph Persistence Layer
+        SR[SurveyRepository]
+        SesR[SessionRepository]
+        StR[StatesRepository]
+        AR[AnswerRepository]
+        QR[QuestionRepository]
+    end
+
+    subgraph Database
+        DB[(PostgreSQL)]
+    end
+
+    Browser --> SC
+    API_Client --> SC
+    SC --> SMS
+    SC --> SS
+
+    SMS --> AM
+    AM --> A1
+    AM --> A2
+    AM --> AN
+
+    A1 --> IE
+    A1 --> SF
+    A2 --> IE
+    A2 --> SF
+    AN --> IE
+    AN --> SF
+
+    SMS --> SR
+    SMS --> StR
+    SMS --> AR
+    SS --> SesR
+    SC --> QR
+
+    SR --> DB
+    SesR --> DB
+    StR --> DB
+    AR --> DB
+    QR --> DB
+
+    style AM fill:#f9f,stroke:#333,stroke-width:2px
+    style IE fill:#bbf,stroke:#333,stroke-width:2px
+    style DB fill:#bfb,stroke:#333,stroke-width:2px
+```
+
+## 8. Information Flow: Question Selection
+
+```mermaid
+graph LR
+    A[Current Observations<br/>TIntIntMap] --> B[For each Skill]
+    B --> C[Query P_S | obs]
+    C --> D[Calculate H_S<br/>current entropy]
+    D --> E{Skill Valid?}
+    E -->|No| B
+    E -->|Yes| F[For each Question]
+    F --> G[Query P_Q | obs]
+    G --> H[For each Answer State]
+    H --> I[Create hypothetical<br/>obs + Q=state]
+    I --> J[Query P_S | hypothetical]
+    J --> K[Calculate H_S_given_Q]
+    K --> L[Weight by P_Q state]
+    L --> M{More States?}
+    M -->|Yes| H
+    M -->|No| N[Calculate IG<br/>H_S - Expected_H]
+    N --> O{IG > maxIG?}
+    O -->|Yes| P[Update bestQuestion]
+    O -->|No| Q{More Questions?}
+    P --> Q
+    Q -->|Yes| F
+    Q -->|No| R{More Skills?}
+    R -->|Yes| B
+    R -->|No| S[Return bestQuestion]
+
+    style A fill:#e1f5ff
+    style S fill:#c7ffe7
+    style P fill:#ffe1e1
+```
